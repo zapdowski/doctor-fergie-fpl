@@ -101,23 +101,50 @@ def suggest_triple_captain(cap_row, score_col="expected_score"):
     }
 
 
-def _current_vs_optimal(pool_df, current_ids, budget, score_col):
-    """Best starting-XI total for the manager's current squad (from
-    pool_df, restricted to current_ids) vs. for an optimally assembled
-    squad at the same budget (from the full pool_df). Returns
-    (current_total, optimal_total); either can be 0 if infeasible.
-    """
-    current_pool = pool_df[pool_df["id"].isin(current_ids)]
-    current_result = opt.best_starting_xi(current_pool, score_col=score_col)
+def _current_vs_optimal(
+    pool_df, current_ids, budget, score_col, recent_start_counts=None, recent_start_loader=None
+):
+    """Compare current and optimal XIs using the same recent-start adjusted scores."""
+    history = dict(recent_start_counts or {})
+    current_pool = opt.apply_recent_start_adjustment(
+        pool_df[pool_df["id"].isin(current_ids)], history, score_col=score_col
+    )
+    current_result = opt.best_starting_xi(
+        current_pool, score_col=score_col, recent_start_counts=history
+    )
     current_total = (
         current_pool[current_pool["id"].isin(current_result[0])][score_col].sum()
         if current_result
         else 0.0
     )
 
-    optimal_squad = opt.optimize_squad(
-        pool_df.assign(score=pool_df[score_col]), budget=budget, exclude_unavailable=True
-    )
+    checked_ids = set()
+    optimal_squad = None
+    for _ in range(5):
+        adjusted_pool = opt.apply_recent_start_adjustment(
+            pool_df, history, score_col=score_col
+        )
+        optimal_squad = opt.optimize_squad(
+            adjusted_pool.assign(score=adjusted_pool[score_col]),
+            budget=budget,
+            exclude_unavailable=True,
+        )
+        if optimal_squad is None or recent_start_loader is None:
+            break
+        new_ids = sorted(set(optimal_squad["id"].tolist()) - checked_ids)
+        if not new_ids:
+            break
+        checked_ids.update(new_ids)
+        history.update(recent_start_loader(new_ids) or {})
+    if optimal_squad is not None and recent_start_loader is not None:
+        adjusted_pool = opt.apply_recent_start_adjustment(
+            pool_df, history, score_col=score_col
+        )
+        optimal_squad = opt.optimize_squad(
+            adjusted_pool.assign(score=adjusted_pool[score_col]),
+            budget=budget,
+            exclude_unavailable=True,
+        )
     optimal_total = (
         optimal_squad[optimal_squad["is_starting"]]["score"].sum()
         if optimal_squad is not None
@@ -138,6 +165,8 @@ def suggest_reset_chip(
     lookahead_gws=5,
     prior_stats=None,
     last_season_weight=0.3,
+    recent_start_counts=None,
+    recent_start_loader=None,
 ):
     """Compare the manager's current squad against an optimal one at the
     same budget, both for just next_gw (Free Hit territory — a one-week
@@ -165,7 +194,12 @@ def suggest_reset_chip(
         last_season_weight=last_season_weight,
     )
     current_next, optimal_next = _current_vs_optimal(
-        ranked_next, current_ids, budget, "expected_score"
+        ranked_next,
+        current_ids,
+        budget,
+        "expected_score",
+        recent_start_counts=recent_start_counts,
+        recent_start_loader=recent_start_loader,
     )
     gap_next = max(0.0, (optimal_next - current_next) / current_next) if current_next > 0 else 0.0
 
@@ -175,7 +209,14 @@ def suggest_reset_chip(
     scored_5gw = opt.apply_fixture_adjustment(
         scored_5gw, fixtures_data, next_gw, lookahead_gws, fixture_weight=fixture_weight
     )
-    current_5gw, optimal_5gw = _current_vs_optimal(scored_5gw, current_ids, budget, "score")
+    current_5gw, optimal_5gw = _current_vs_optimal(
+        scored_5gw,
+        current_ids,
+        budget,
+        "score",
+        recent_start_counts=recent_start_counts,
+        recent_start_loader=recent_start_loader,
+    )
     gap_5gw = max(0.0, (optimal_5gw - current_5gw) / current_5gw) if current_5gw > 0 else 0.0
 
     wildcard_worthy = gap_5gw >= WILDCARD_GAP_THRESHOLD
