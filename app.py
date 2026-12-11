@@ -1711,7 +1711,16 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
             bank = chip_picks["entry_history"].get("bank", 0) / 10.0
             value = chip_picks["entry_history"].get("value", 0) / 10.0
             reset = chips.suggest_reset_chip(
-                players, chip_current_ids, fixtures_data, next_gw, budget=bank + value, prior_stats=prior_stats
+                players,
+                chip_current_ids,
+                fixtures_data,
+                next_gw,
+                budget=bank + value,
+                prior_stats=prior_stats,
+                recent_start_counts=recent_start_counts,
+                recent_start_loader=lambda ids: load_recent_start_counts(
+                    ids, players, fixtures_data, force_refresh=force_refresh
+                ),
             )
 
             with cols[2]:
