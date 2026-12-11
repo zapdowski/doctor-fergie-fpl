@@ -472,7 +472,7 @@ def _best_formation_from_pool(squad_df, pool_df, score_col):
     return best
 
 
-def best_starting_xi(squad_df, score_col="score"):
+def best_starting_xi(squad_df, score_col="score", recent_start_counts=None):
     """Given a fixed 15-player squad (e.g. a manager's actual squad — no
     budget/transfers involved), pick the best-scoring valid starting XI.
 
@@ -487,17 +487,29 @@ def best_starting_xi(squad_df, score_col="score"):
     squad doesn't have enough players at some position for any valid
     formation (shouldn't happen for a real 2/5/5/3 FPL squad).
 
-    Players below STARTING_CHANCE_THRESHOLD chance of playing (see
-    is_starting_eligible) are excluded from consideration entirely on the
-    first pass — including, if needed, by picking a different formation
-    that doesn't require them, not just being outranked within their own
-    position. They're only allowed back in on a second pass if no valid
-    formation can be filled from eligible players alone (e.g. a position
-    is so thin on fit players that even the least demanding formation needs
-    more than are available).
+    Players below STARTING_CHANCE_THRESHOLD chance of playing are excluded
+    from the first pass. If recent_start_counts is supplied, players with
+    zero starts in the sampled completed matches are also held out when a
+    valid XI can be formed without them. Unknown recent-start data stays
+    neutral. The picker falls back to availability-eligible players, then the
+    full squad, only when needed to make a valid formation.
     """
     eligible_df = squad_df[is_starting_eligible(squad_df)]
-    best = _best_formation_from_pool(squad_df, eligible_df, score_col)
+    recent_eligible_df = eligible_df
+    if recent_start_counts:
+        recent_starts = squad_df["id"].map(
+            lambda player_id: recent_start_counts.get(str(player_id), recent_start_counts.get(player_id))
+        )
+        recent_matches = recent_starts.map(lambda value: (value or {}).get("matches", 0))
+        recent_counts = recent_starts.map(lambda value: (value or {}).get("starts"))
+        has_recent_data = recent_starts.notna()
+        has_sample = recent_matches >= 1
+        started_recently = (~has_recent_data) | (~has_sample) | (recent_counts.fillna(0) > 0)
+        recent_eligible_df = eligible_df[started_recently.loc[eligible_df.index]]
+
+    best = _best_formation_from_pool(squad_df, recent_eligible_df, score_col)
+    if best is None:
+        best = _best_formation_from_pool(squad_df, eligible_df, score_col)
     if best is None:
         best = _best_formation_from_pool(squad_df, squad_df, score_col)
     if best is None:
