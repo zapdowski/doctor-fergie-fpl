@@ -1887,6 +1887,35 @@ def render_optimizer_tab(bootstrap, players, fixtures_data, force_refresh):
         )
         return scored
 
+    def optimize_with_recent_start_adjustment(scored, **optimizer_kwargs):
+        # Iteratively fetch recent starts for the current best squad, then
+        # rerun optimization with the same start-adjusted scores used by
+        # Team Builder. This avoids fetching history for the entire player pool.
+        recent_counts = {}
+        checked_ids = set()
+        squad_df = None
+        for _ in range(5):
+            adjusted = opt.apply_recent_start_adjustment(
+                scored, recent_counts, score_col="score"
+            )
+            squad_df = opt.optimize_squad(adjusted, **optimizer_kwargs)
+            if squad_df is None or fixtures_data is None:
+                return squad_df
+            selected_ids = set(squad_df["id"].tolist())
+            new_ids = sorted(selected_ids - checked_ids)
+            if not new_ids:
+                return squad_df
+            checked_ids.update(new_ids)
+            recent_counts.update(
+                load_recent_start_counts(
+                    new_ids, players, fixtures_data, force_refresh=False
+                )
+            )
+        adjusted = opt.apply_recent_start_adjustment(
+            scored, recent_counts, score_col="score"
+        )
+        return opt.optimize_squad(adjusted, **optimizer_kwargs)
+
     def render_optimizer_result(squad_df):
         if squad_df is None:
             st.error("No feasible squad found under these constraints (try a higher budget).")
@@ -1908,7 +1937,7 @@ def render_optimizer_tab(bootstrap, players, fixtures_data, force_refresh):
 
     if run_clicked:
         scored = score_with_all_adjustments(players)
-        squad_df = opt.optimize_squad(
+        squad_df = optimize_with_recent_start_adjustment(
             scored,
             budget=budget,
             exclude_unavailable=exclude_unavailable,
@@ -1936,8 +1965,12 @@ def render_optimizer_tab(bootstrap, players, fixtures_data, force_refresh):
         max_scored = opt.apply_fixture_adjustment(
             max_scored, fixtures_data, default_start_gw, 5, fixture_weight=0.5
         )
-        squad_df = opt.optimize_squad(
-            max_scored, budget=100.0, exclude_unavailable=True, formation=None, budget_weight=0.0
+        squad_df = optimize_with_recent_start_adjustment(
+            max_scored,
+            budget=100.0,
+            exclude_unavailable=True,
+            formation=None,
+            budget_weight=0.0,
         )
         render_optimizer_result(squad_df)
 
