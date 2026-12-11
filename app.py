@@ -1176,10 +1176,11 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
     st.markdown(f"#### Ideal XI for Next Gameweek (GW{next_gw})")
     st.caption(
         "Best starting XI from your actual 15-man squad for the upcoming gameweek — "
-        "form, points-per-game, last season, fixture outlook, and recent starts all inform "
-        "the pick. Players with no estimated starts in their last three completed team "
-        "matches are benched when a valid formation allows it. FPL history does not always "
-        "provide a direct start flag, so 60+ minutes is used as a proxy."
+        "form, points-per-game, last season, fixture outlook, and recent starting trends "
+        "inform the pick. Repeated starts earn more of a player's projected points; players "
+        "with fewer than two estimated starts in their last three completed team matches "
+        "are deprioritized when a valid formation allows it. FPL history may not provide a "
+        "direct start flag, so 60+ minutes is used as a proxy."
     )
     if fixtures_data is None:
         st.info("Fixtures unavailable this session — can't factor in fixture difficulty.")
@@ -1198,6 +1199,9 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                 )
             ranked = recommend.recommend_captain(
                 current_ids, players, fixtures_data, next_gw, prior_stats=prior_stats
+            )
+            ranked = opt.apply_recent_start_adjustment(
+                ranked, recent_start_counts, score_col="expected_score"
             )
             ranked["next_opp"] = ranked["team"].map(next_opp_by_team).fillna("—")
             result = opt.best_starting_xi(ranked, score_col="expected_score", recent_start_counts=recent_start_counts) if not ranked.empty else None
@@ -1263,10 +1267,10 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                     "toggle or move the slider."
                 )
                 st.caption(
-                    "Transfer ranking gives extra priority to injured or low-availability "
-                    "players as transfer-outs. The displayed expected-score gain remains "
-                    "the projected point change; low-chance players are left out of the "
-                    "recommended XI when a valid formation allows it."
+                    "Recent starting trends now adjust projected points for both transfer "
+                    "candidates and the resulting XI. The app checks the recommended incoming "
+                    "players' recent history before finalizing suggestions; low-start players "
+                    "are deprioritized where other valid options exist."
                 )
                 chip_choice = st.radio(
                     "Planning to play a chip next gameweek?",
@@ -1401,22 +1405,48 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                             )
                         else:
                             transfer_pool = ranked_all.assign(score=ranked_all["expected_score"])
+                        checked_start_history = set(current_ids)
+                        all_suggestions = []
+                        for _ in range(4):
+                            adjusted_transfer_pool = opt.apply_recent_start_adjustment(
+                                transfer_pool, recent_start_counts, score_col="score"
+                            )
+                            all_suggestions = opt.suggest_transfers(
+                                current_ids,
+                                adjusted_transfer_pool,
+                                bank=bank,
+                                num_transfers=max_transfers,
+                                free_transfers=effective_free_transfers,
+                                budget_weight=1.0 if maximize_budget_transfers else 0.0,
+                            )
+                            incoming_ids = [suggestion["in_id"] for suggestion in all_suggestions]
+                            newly_seen = sorted(set(incoming_ids) - checked_start_history)
+                            if not newly_seen:
+                                break
+                            recent_start_counts.update(
+                                load_recent_start_counts(
+                                    list(current_ids) + newly_seen,
+                                    players,
+                                    fixtures_data,
+                                    force_refresh=force_refresh,
+                                )
+                            )
+                            checked_start_history.update(newly_seen)
+                        # Re-score the full pool with the latest recent-start
+                        # data before comparing transfer counts and building the XI.
+                        adjusted_transfer_pool = opt.apply_recent_start_adjustment(
+                            transfer_pool, recent_start_counts, score_col="score"
+                        )
                         all_suggestions = opt.suggest_transfers(
                             current_ids,
-                            transfer_pool,
+                            adjusted_transfer_pool,
                             bank=bank,
                             num_transfers=max_transfers,
                             free_transfers=effective_free_transfers,
                             budget_weight=1.0 if maximize_budget_transfers else 0.0,
                         )
-                        incoming_ids = [suggestion["in_id"] for suggestion in all_suggestions]
-                        recent_start_counts.update(
-                            load_recent_start_counts(
-                                list(current_ids) + incoming_ids,
-                                players,
-                                fixtures_data,
-                                force_refresh=force_refresh,
-                            )
+                        ranked_all = opt.apply_recent_start_adjustment(
+                            ranked_all, recent_start_counts, score_col="expected_score"
                         )
 
                         def _apply_transfers(k):
@@ -1605,6 +1635,9 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
             chip_current_ids = [p["element"] for p in chip_picks["picks"]]
             chip_ranked_next = recommend.recommend_captain(
                 chip_current_ids, players, fixtures_data, next_gw, prior_stats=prior_stats
+            )
+            chip_ranked_next = opt.apply_recent_start_adjustment(
+                chip_ranked_next, recent_start_counts, score_col="expected_score"
             )
             chip_xi = (
                 opt.best_starting_xi(chip_ranked_next, score_col="expected_score", recent_start_counts=recent_start_counts)
