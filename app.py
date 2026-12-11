@@ -16,6 +16,7 @@ if not hasattr(opt, "DEFAULT_FORM_WEIGHT"):
     opt = importlib.reload(opt)
 
 CACHE_MAX_AGE_SECONDS = 3600  # 1 hour
+RECENT_START_CACHE_MAX_AGE_SECONDS = 3600  # 1 hour
 PRIOR_SEASON_CACHE_MAX_AGE_SECONDS = 90 * 24 * 3600  # completed-season stats never change
 
 st.set_page_config(page_title="Doctor Fergie", page_icon="⚽", layout="wide")
@@ -539,6 +540,23 @@ def load_prior_season_stats(player_ids, force_refresh=False):
         max_age_seconds=PRIOR_SEASON_CACHE_MAX_AGE_SECONDS,
         force_refresh=force_refresh,
     )
+
+
+def load_recent_start_counts(player_ids, players_df, fixtures_data, force_refresh=False):
+    player_ids = sorted({int(player_id) for player_id in player_ids})
+    team_by_player = dict(zip(players_df["id"].astype(int), players_df["team"].astype(int)))
+    player_teams = {player_id: team_by_player.get(player_id) for player_id in player_ids}
+    cache_signature = ",".join(
+        f"{player_id}:{player_teams[player_id]}" for player_id in player_ids
+    )
+    cache_key = f"recent-starts:v1:{cache_signature}"
+    recent_starts, _, _, _ = get_or_fetch(
+        cache_key,
+        lambda: history.fetch_recent_start_counts(player_teams, fixtures_data),
+        max_age_seconds=RECENT_START_CACHE_MAX_AGE_SECONDS,
+        force_refresh=force_refresh,
+    )
+    return recent_starts
 
 
 def build_player_table(bootstrap):
@@ -1111,6 +1129,7 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
     # already pulled it this session.
     with st.spinner("Fetching last-season stats for all players (first time only)..."):
         prior_stats, _, _, _ = load_prior_season_stats(tuple(players["id"]))
+    recent_start_counts = {}
 
     st.markdown("#### Squad")
     squad_df = team.build_squad_df(picks, players, live=live)
@@ -1157,9 +1176,10 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
     st.markdown(f"#### Ideal XI for Next Gameweek (GW{next_gw})")
     st.caption(
         "Best starting XI from your actual 15-man squad for the upcoming gameweek — "
-        "form, points-per-game, and last season's performance, adjusted for that "
-        "gameweek's specific fixture (a blank scores 0, a double counts both fixtures). "
-        "Not a transfer suggestion, just the best way to line up what you already own."
+        "form, points-per-game, last season, fixture outlook, and recent starts all inform "
+        "the pick. Players with no estimated starts in their last three completed team "
+        "matches are benched when a valid formation allows it. FPL history does not always "
+        "provide a direct start flag, so 60+ minutes is used as a proxy."
     )
     if fixtures_data is None:
         st.info("Fixtures unavailable this session — can't factor in fixture difficulty.")
@@ -1172,11 +1192,15 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
 
         if current_picks is not None:
             current_ids = [p["element"] for p in current_picks["picks"]]
+            with st.spinner("Checking recent starts for your squad..."):
+                recent_start_counts = load_recent_start_counts(
+                    current_ids, players, fixtures_data, force_refresh=force_refresh
+                )
             ranked = recommend.recommend_captain(
                 current_ids, players, fixtures_data, next_gw, prior_stats=prior_stats
             )
             ranked["next_opp"] = ranked["team"].map(next_opp_by_team).fillna("—")
-            result = opt.best_starting_xi(ranked, score_col="expected_score") if not ranked.empty else None
+            result = opt.best_starting_xi(ranked, score_col="expected_score", recent_start_counts=recent_start_counts) if not ranked.empty else None
             if result is None:
                 st.info("Couldn't determine an ideal XI for the next gameweek.")
             else:
@@ -1385,6 +1409,15 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                             free_transfers=effective_free_transfers,
                             budget_weight=1.0 if maximize_budget_transfers else 0.0,
                         )
+                        incoming_ids = [suggestion["in_id"] for suggestion in all_suggestions]
+                        recent_start_counts.update(
+                            load_recent_start_counts(
+                                list(current_ids) + incoming_ids,
+                                players,
+                                fixtures_data,
+                                force_refresh=force_refresh,
+                            )
+                        )
 
                         def _apply_transfers(k):
                             ids = list(current_ids)
@@ -1394,7 +1427,7 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
 
                         def _net_expected_score(k):
                             hypo_ranked = ranked_all[ranked_all["id"].isin(_apply_transfers(k))]
-                            hypo_result = opt.best_starting_xi(hypo_ranked, score_col="expected_score")
+                            hypo_result = opt.best_starting_xi(hypo_ranked, score_col="expected_score", recent_start_counts=recent_start_counts)
                             if hypo_result is None:
                                 return None
                             hypo_starters = hypo_ranked[hypo_ranked["id"].isin(hypo_result[0])]
@@ -1491,7 +1524,7 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                         new_ranked = ranked_all[ranked_all["id"].isin(_apply_transfers(num_to_use))].copy()
                         new_ranked["next_opp"] = new_ranked["team"].map(next_opp_by_team).fillna("—")
                         new_result = (
-                            opt.best_starting_xi(new_ranked, score_col="expected_score")
+                            opt.best_starting_xi(new_ranked, score_col="expected_score", recent_start_counts=recent_start_counts)
                             if not new_ranked.empty
                             else None
                         )
@@ -1574,7 +1607,7 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
                 chip_current_ids, players, fixtures_data, next_gw, prior_stats=prior_stats
             )
             chip_xi = (
-                opt.best_starting_xi(chip_ranked_next, score_col="expected_score")
+                opt.best_starting_xi(chip_ranked_next, score_col="expected_score", recent_start_counts=recent_start_counts)
                 if not chip_ranked_next.empty
                 else None
             )
