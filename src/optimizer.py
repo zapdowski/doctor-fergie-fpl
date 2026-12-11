@@ -421,6 +421,37 @@ def formation_label(squad_df):
     return f"{counts.get('DEF', 0)}-{counts.get('MID', 0)}-{counts.get('FWD', 0)}"
 
 
+def apply_recent_start_adjustment(players_df, recent_start_counts, score_col="score"):
+    """Discount projected points when recent minutes suggest a player may
+    only appear from the bench. A 25% cameo floor preserves expected points
+    for substitute appearances; unknown recent history remains unchanged.
+    """
+    if not recent_start_counts or score_col not in players_df.columns:
+        return players_df
+    df = players_df.copy()
+    multipliers = {}
+    rates = {}
+    for player_id in df["id"]:
+        record = recent_start_counts.get(str(player_id), recent_start_counts.get(player_id))
+        if not record:
+            continue
+        try:
+            starts = float(record.get("starts", 0))
+            matches = float(record.get("matches", 0))
+        except (TypeError, ValueError):
+            continue
+        if matches <= 0:
+            continue
+        rate = min(max(starts / matches, 0.0), 1.0)
+        rates[player_id] = rate
+        multipliers[player_id] = 0.25 + 0.75 * rate
+    if multipliers:
+        df["recent_start_rate"] = df["id"].map(rates)
+        mask = df["id"].isin(multipliers)
+        df.loc[mask, score_col] = df.loc[mask, score_col] * df.loc[mask, "id"].map(multipliers)
+    return df
+
+
 def is_starting_eligible(df):
     """True for players safe to name in a starting XI next gameweek: not
     confirmed injured/suspended/unavailable, and not below
@@ -489,25 +520,32 @@ def best_starting_xi(squad_df, score_col="score", recent_start_counts=None):
 
     Players below STARTING_CHANCE_THRESHOLD chance of playing are excluded
     from the first pass. If recent_start_counts is supplied, players with
-    zero starts in the sampled completed matches are also held out when a
-    valid XI can be formed without them. Unknown recent-start data stays
-    neutral. The picker falls back to availability-eligible players, then the
-    full squad, only when needed to make a valid formation.
+    fewer than two estimated starts out of the last three completed matches
+    are deprioritized; the picker relaxes that preference only when needed
+    to form a valid XI. Unknown recent-start data stays neutral.
     """
     eligible_df = squad_df[is_starting_eligible(squad_df)]
     recent_eligible_df = eligible_df
+    positive_start_df = eligible_df
     if recent_start_counts:
-        recent_starts = squad_df["id"].map(
+        recent_records = squad_df["id"].map(
             lambda player_id: recent_start_counts.get(str(player_id), recent_start_counts.get(player_id))
         )
-        recent_matches = recent_starts.map(lambda value: (value or {}).get("matches", 0))
-        recent_counts = recent_starts.map(lambda value: (value or {}).get("starts"))
-        has_recent_data = recent_starts.notna()
-        has_sample = recent_matches >= 1
-        started_recently = (~has_recent_data) | (~has_sample) | (recent_counts.fillna(0) > 0)
-        recent_eligible_df = eligible_df[started_recently.loc[eligible_df.index]]
+        recent_starts = recent_records.map(lambda record: (record or {}).get("starts"))
+        recent_matches = recent_records.map(lambda record: (record or {}).get("matches", 0))
+        has_sample = recent_matches.fillna(0) > 0
+        start_rate = recent_starts.fillna(0) / recent_matches.replace(0, float("nan"))
+        # Prefer a repeated recent starting pattern. If that leaves no valid
+        # formation, relax to any recent start, then to the normal availability
+        # pool so a real squad can still produce an XI.
+        reliable = (~has_sample) | (recent_matches < 2) | (start_rate >= (2 / 3))
+        positive = (~has_sample) | (recent_matches < 2) | (recent_starts.fillna(0) > 0)
+        recent_eligible_df = eligible_df[reliable.loc[eligible_df.index]]
+        positive_start_df = eligible_df[positive.loc[eligible_df.index]]
 
     best = _best_formation_from_pool(squad_df, recent_eligible_df, score_col)
+    if best is None:
+        best = _best_formation_from_pool(squad_df, positive_start_df, score_col)
     if best is None:
         best = _best_formation_from_pool(squad_df, eligible_df, score_col)
     if best is None:
