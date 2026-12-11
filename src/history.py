@@ -56,3 +56,104 @@ def fetch_prior_season_stats(player_ids):
             if data is not None:
                 stats[str(player_id)] = data
     return stats
+
+
+RECENT_START_SAMPLE_SIZE = 3
+START_MINUTES_PROXY = 60
+
+
+def _completed_rounds_by_team(fixtures):
+    rounds = {}
+    for fixture in fixtures or []:
+        event = fixture.get("event")
+        if event is None:
+            continue
+        for team_id in (fixture.get("team_h"), fixture.get("team_a")):
+            if team_id is None:
+                continue
+            rounds.setdefault(int(team_id), {}).setdefault(int(event), []).append(
+                bool(fixture.get("finished"))
+            )
+    return {
+        team_id: sorted(event for event, statuses in events.items() if statuses and all(statuses))
+        for team_id, events in rounds.items()
+    }
+
+
+def _fetch_recent_starts_one(player_id, team_id, completed_rounds, sample_size):
+    try:
+        summary = fpl_api.fetch_element_summary(player_id)
+    except fpl_api.FPLAPIError:
+        return player_id, None
+
+    rows = summary.get("history") or []
+    row_rounds = []
+    for row in rows:
+        try:
+            row_rounds.append(int(row["round"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not row_rounds:
+        return player_id, None
+
+    first_round = min(row_rounds)
+    rounds = [event for event in completed_rounds if event >= first_round][-sample_size:]
+    if not rounds:
+        return player_id, None
+
+    by_round = {}
+    for row in rows:
+        try:
+            event = int(row["round"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_round.setdefault(event, []).append(row)
+
+    starts = 0
+    for event in rounds:
+        started = False
+        for row in by_round.get(event, []):
+            raw_starts = row.get("starts")
+            if raw_starts is not None:
+                try:
+                    started = started or float(raw_starts) > 0
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            try:
+                minutes = float(row.get("minutes") or 0)
+            except (TypeError, ValueError):
+                minutes = 0
+            started = started or minutes >= START_MINUTES_PROXY
+        starts += int(started)
+
+    return player_id, {"starts": starts, "matches": len(rounds)}
+
+
+def fetch_recent_start_counts(player_teams, fixtures, sample_size=RECENT_START_SAMPLE_SIZE):
+    """Return recent starts by player ID for players with completed team matches.
+
+    FPL's player history does not consistently expose a per-match starting flag,
+    so minutes >= 60 is used as a conservative start proxy when no starts field
+    is supplied. Unknown histories are omitted so callers can leave those
+    players' availability unchanged.
+    """
+    rounds_by_team = _completed_rounds_by_team(fixtures)
+    stats = {}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futures = [
+            ex.submit(
+                _fetch_recent_starts_one,
+                player_id,
+                team_id,
+                rounds_by_team.get(int(team_id), []),
+                sample_size,
+            )
+            for player_id, team_id in player_teams.items()
+            if team_id is not None
+        ]
+        for future in as_completed(futures):
+            player_id, data = future.result()
+            if data is not None:
+                stats[str(player_id)] = data
+    return stats
