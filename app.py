@@ -1788,7 +1788,8 @@ def render_my_team_tab(bootstrap, players, fixtures_data, force_refresh):
 SCORE_CAVEAT = (
     "Scores blend recent form, points-per-game, last season's performance, and each "
     "fixture's outlook (a goals model fitted to this season's actual results, once "
-    "there's enough of it — falling back to a simpler estimate early on) — not a "
+    "there's enough of it — falling back to a simpler estimate early on), with recent "
+    "starts lowering projections for likely bench options — not a "
     "guaranteed points forecast, and still noisiest early in the season when there's "
     "little of any of this to draw on. Treat suggestions as a starting point, not "
     "gospel."
